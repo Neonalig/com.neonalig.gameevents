@@ -1,0 +1,22 @@
+{
+  "name": "com.neonalig.gameeventsystem",
+  "version": "1.0.0",
+  "displayName": "Neonalig Game Event System",
+  "description": "A flexible and easy-to-use event system for Unity, allowing developers to create and manage game events with ease.",
+  "unity": "2021.3",
+  "keywords": [
+    "game events",
+    "event system",
+    "event bus",
+    "inspector",
+    "editor"
+  ],
+  "author": {
+    "name": "Neonalig"
+  },
+  "dependencies": {
+    "com.neonalig.core": "1.0.0",
+    "com.neonalig.extensions": "1.0.0",
+    "com.neonalig.hashing": "1.0.0"
+  }
+}

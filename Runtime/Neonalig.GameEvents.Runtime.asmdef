@@ -1,0 +1,16 @@
+{
+    "name": "Neonalig.GameEvents.Runtime",
+    "rootNamespace": "Neonalig.GameEvents",
+    "references": [
+        "GUID:7e4d44d4ae91a5f49a7eaee7fe550f46"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
