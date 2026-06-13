@@ -3,6 +3,7 @@
     "rootNamespace": "Neonalig.GameEvents.Editor",
     "references": [
         "GUID:7e4d44d4ae91a5f49a7eaee7fe550f46",
+        "GUID:852cfcc2c83106445bff2bd0d003f000",
         "GUID:53dd29dc38f6c834a8e2b3fad3755497",
         "GUID:60e3a3f8040d68e448d408814004829d",
         "GUID:fa26ec41421969144931ce82dd4dc89b"

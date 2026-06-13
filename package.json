@@ -1,6 +1,6 @@
 {
-  "name": "com.neonalig.gameeventsystem",
-  "version": "1.0.0",
+  "name": "com.neonalig.gameevents",
+  "version": "1.1.0",
   "displayName": "Neonalig Game Event System",
   "description": "A flexible and easy-to-use event system for Unity, allowing developers to create and manage game events with ease.",
   "unity": "2021.3",

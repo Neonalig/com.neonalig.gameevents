@@ -7,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using JetBrains.Annotations;
+using Neonalig.Core.Editor;
 using Neonalig.Extensions;
 using Neonalig.Hashing;
 using UnityEditor;
@@ -38,48 +39,53 @@ namespace Neonalig.GameEvents.Editor
         #region Listener Injection
 
         private bool _isListening = false;
-        private GameEventSystem? _listeningInstance = null;
+
+        // We keep these so we can re-sub/unsub cleanly even across editor state changes.
+        private GameEventSystem.EventPublishedDelegate<GameEvent>? _onEventSentHandler;
+        private GameEventSystem.WeakEventPublishedDelegate? _onWeakEventSentHandler;
+        private GameEventSystem.EventPublishedDelegate<GameEvent>? _onUnhandledEventSentHandler;
+        private GameEventSystem.WeakEventPublishedDelegate? _onUnhandledWeakEventSentHandler;
 
         private void StartListening()
         {
             if (_isListening)
-            {
-                if (_listeningInstance == null)
-                    StopListening(); // Invalid instance, so stop listening to the old one.
-                else
-                    return;
-            }
+                return;
 
-            if (!GameEventSystem.HasInstance)
-                return; // No instance to listen to.
-            var inst = GameEventSystem.Instance;
-
+            // Static system: safe to subscribe any time we're in play mode.
             _isListening = true;
-            _listeningInstance = inst;
-            inst.OnEventSent += OnEventSent;
-            inst.OnWeakEventSent += OnWeakEventSent;
-            inst.OnUnhandledEventSent += OnUnhandledEventSent;
-            inst.OnUnhandledWeakEventSent += OnWeakUnhandledEventSent;
+
+            _onEventSentHandler ??= OnEventSent;
+            _onWeakEventSentHandler ??= OnWeakEventSent;
+            _onUnhandledEventSentHandler ??= OnUnhandledEventSent;
+            _onUnhandledWeakEventSentHandler ??= OnWeakUnhandledEventSent;
+
+            GameEventSystem.OnEventPublished += _onEventSentHandler;
+            GameEventSystem.OnWeakEventPublished += _onWeakEventSentHandler;
+            GameEventSystem.OnUnhandledEventPublished += _onUnhandledEventSentHandler;
+            GameEventSystem.OnUnhandledWeakEventPublished += _onUnhandledWeakEventSentHandler;
         }
 
         private void StopListening()
         {
-            _isListening = false;
-            if (_listeningInstance == null)
-                return; // Nothing to stop listening to.
+            if (!_isListening)
+                return;
 
-            _listeningInstance.OnEventSent -= OnEventSent;
-            _listeningInstance.OnWeakEventSent -= OnWeakEventSent;
-            _listeningInstance.OnUnhandledEventSent -= OnUnhandledEventSent;
-            _listeningInstance.OnUnhandledWeakEventSent -= OnWeakUnhandledEventSent;
-            _listeningInstance = null;
+            _isListening = false;
+
+            // Remove if previously added (null-conditional for safety).
+            if (_onEventSentHandler is { } a) GameEventSystem.OnEventPublished -= a;
+            if (_onWeakEventSentHandler is { } b) GameEventSystem.OnWeakEventPublished -= b;
+            if (_onUnhandledEventSentHandler is { } c) GameEventSystem.OnUnhandledEventPublished -= c;
+            if (_onUnhandledWeakEventSentHandler is { } d) GameEventSystem.OnUnhandledWeakEventPublished -= d;
         }
 
         private void OnEnable()
         {
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
             SceneManager.sceneLoaded += OnSceneLoaded;
-            StartListening();
+
+            if (EditorApplication.isPlaying)
+                StartListening();
 
             _filterIsDirty = true;
         }
@@ -88,6 +94,7 @@ namespace Neonalig.GameEvents.Editor
         {
             EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
             SceneManager.sceneLoaded -= OnSceneLoaded;
+
             StopListening();
         }
 
@@ -101,26 +108,19 @@ namespace Neonalig.GameEvents.Editor
                 case PlayModeStateChange.EnteredPlayMode:
                     StartListening();
                     break;
+                case PlayModeStateChange.ExitingPlayMode:
+                    // Ensure we stop before quit/teardown.
+                    StopListening();
+                    break;
             }
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
-            // When a new scene is loaded, the GameEventSystem instance may have changed.
-            if (_isListening)
-            {
-                var previousInstance = _listeningInstance;
-                StopListening();
-                StartListening();
-
-                // If ClearOnInstanceLost is enabled, and we had to reconnect to a different instance
-                // (or if the previous instance was destroyed, and we couldn't reconnect),
-                // clear the events list
-                if (ClearOnInstanceLost && (previousInstance != _listeningInstance || previousInstance == null || _listeningInstance == null))
-                {
-                    Clear();
-                }
-            }
+            // Static system: no instance changes to track.
+            // If configured, you may still want to clear on scene changes (treat as "instance lost" equivalent).
+            if (_isListening && ClearOnInstanceLost)
+                Clear();
         }
 
         private void OnDestroy()
@@ -138,7 +138,7 @@ namespace Neonalig.GameEvents.Editor
         private void OnWeakEventSent(object e)
         {
             if (e is GameEvent gameEvent)
-                AddEvent(gameEvent, true);
+                AddEvent(gameEvent, isWeak: true);
             else
                 Debug.LogWarning($"Weak event sent with wrong type: {e.GetType()}");
         }
@@ -146,7 +146,7 @@ namespace Neonalig.GameEvents.Editor
         private void OnWeakUnhandledEventSent(object e)
         {
             if (e is GameEvent gameEvent)
-                AddEvent(gameEvent, true, isUnhandled: true);
+                AddEvent(gameEvent, isWeak: true, isUnhandled: true);
             else
                 Debug.LogWarning($"Weak unhandled event sent with wrong type: {e.GetType()}");
         }
@@ -155,6 +155,7 @@ namespace Neonalig.GameEvents.Editor
         {
             var trace = new StackTrace(1, fNeedFileInfo: true);
             uint hash;
+
             if (Collapse)
             {
                 hash = trace.GetFnv32Hash();
@@ -177,7 +178,14 @@ namespace Neonalig.GameEvents.Editor
 
             // Otherwise (or if collapsing is disabled), create a new event holder.
             var holder = CreateInstance<GameEventHolder>();
-            holder.Init(e, isWeak, isUnhandled, trace, hash, _listeningInstance?.Internal_GetListeners(e) ?? Array.Empty<Delegate>());
+            holder.Init(
+                e,
+                isWeak,
+                isUnhandled,
+                trace,
+                hash,
+                GameEventSystem.GetListeners(e) // static debug accessor now
+            );
             holder.hideFlags = HideFlags.HideAndDontSave;
             _events.Add(holder);
 
@@ -318,14 +326,13 @@ namespace Neonalig.GameEvents.Editor
                 StackTrace = trace.ToString();
                 Hash = hash;
 
-                // Find the frame which called the event constructor
+                // Find the frame which called into GameEventSystem (static).
                 int i = 0;
                 bool enteredEventSystem = false;
                 StackFrame? callerFrame = null;
+
                 for (; i < StackTraceObj.FrameCount; i++)
                 {
-                    // Skip frames until we find those such as SendEvent or SendEvent_Internal from GameEventSystem
-                    //  Once we find the first frame from GameEventSystem, continue until we exit it; that is the frame we want
                     StackFrame frame = StackTraceObj.GetFrame(i);
                     MethodBase method = frame.GetMethod();
                     if (method.DeclaringType == typeof(GameEventSystem))
@@ -333,13 +340,10 @@ namespace Neonalig.GameEvents.Editor
                         enteredEventSystem = true;
                         continue;
                     }
-                    if (enteredEventSystem)
+                    if (enteredEventSystem && method.DeclaringType != typeof(GameEventSystem))
                     {
-                        if (method.DeclaringType != typeof(GameEventSystem))
-                        {
-                            callerFrame = frame;
-                            break;
-                        }
+                        callerFrame = frame;
+                        break;
                     }
                 }
 
@@ -349,10 +353,6 @@ namespace Neonalig.GameEvents.Editor
                     LineNumber = callerFrame.GetFileLineNumber();
                     ColumnNumber = callerFrame.GetFileColumnNumber();
                 }
-                // else
-                //     Debug.LogWarning($"Failed to extract file path and line number from stack frame {callerFrame} (or could not find frame at index {i}).");
-                // Above fails when we receive an event over the network, as it attempts to extract the stack trace from FromJsonInternal, a c++ binding of the Unity API.
-                //  No point logging in this scenario, as this will be logged for every single network event.
 
                 Listeners = listeners.Select(d => d.Method).ToArray();
             }
@@ -542,6 +542,8 @@ namespace Neonalig.GameEvents.Editor
             DrawBody();
             if (_selectedIndex >= 0 && _selectedIndex < _filtered.Count)
                 DrawSelection();
+
+            HandleCopyShortcut();
         }
 
         private bool MatchesFilter(GameEventHolder? holder)
@@ -584,7 +586,7 @@ namespace Neonalig.GameEvents.Editor
                 menu.AddSeparator(string.Empty);
                 menu.AddItem(new GUIContent("Clear On Play", "Clear all events when entering Play mode."), ClearOnPlay, () => ClearOnPlay = !ClearOnPlay);
                 menu.AddItem(new GUIContent("Clear On Recompile", "Clear all events when recompiling scripts."), ClearOnRecompile, () => ClearOnRecompile = !ClearOnRecompile);
-                menu.AddItem(new GUIContent("Clear On Instance Lost", "Clear all events when the GameEventSystem instance is lost (e.g. on scene reload)."), ClearOnInstanceLost, () => ClearOnInstanceLost = !ClearOnInstanceLost);
+                menu.AddItem(new GUIContent("Clear On Scene Load", "Clear all events when a new scene is loaded while listening."), ClearOnInstanceLost, () => ClearOnInstanceLost = !ClearOnInstanceLost);
                 menu.ShowAsContext();
             }
 
@@ -595,7 +597,6 @@ namespace Neonalig.GameEvents.Editor
             {
                 IsPaused = newIsPaused;
                 if (!newIsPaused)
-                    // If we're unpausing, clear our filter to ensure we display all events.
                     ClearFilter();
             }
 
@@ -615,12 +616,10 @@ namespace Neonalig.GameEvents.Editor
                 Repaint();
             }
 
-            var inst = GameEventSystem.HasInstance ? GameEventSystem.Instance : null;
-            if (!_isListening || inst == null || _listeningInstance != inst)
+            // Static: show a simple listen toggle (only meaningful in play mode).
+            if (!_isListening)
             {
-                if (_listeningInstance == null)
-                    StopListening();
-                EditorGUI.BeginDisabledGroup(!GameEventSystem.HasInstance);
+                EditorGUI.BeginDisabledGroup(!EditorApplication.isPlaying);
                 if (GUILayout.Button("Listen", EditorStyles.toolbarButton))
                     StartListening();
                 EditorGUI.EndDisabledGroup();
@@ -628,6 +627,28 @@ namespace Neonalig.GameEvents.Editor
 
             GUILayout.FlexibleSpace();
 
+            // Copy All/Selected button
+            if (_filtered.Count > 0)
+            {
+                GUIContent copyContent = _selectedIndex >= 0 && _selectedIndex < _filtered.Count
+                    ? EditorGUIUtility.TrTextContent("Copy Selected", "Copy the details of the selected event to the clipboard as JSON.")
+                    : EditorGUIUtility.TrTextContent("Copy All", "Copy the details of all events to the clipboard as JSON.");
+                if (GUILayout.Button(copyContent, EditorStyles.toolbarButton))
+                {
+                    if (_selectedIndex >= 0 && _selectedIndex < _filtered.Count)
+                    {
+                        var holder = (GameEventHolder)_filtered[_selectedIndex].targetObject;
+                        CopyAsJson(holder);
+                    }
+                    else
+                    {
+                        var holders = _filtered.Select(so => (GameEventHolder)so.targetObject).ToArray();
+                        CopyMultipleAsJson(holders);
+                    }
+                }
+            }
+
+            // Search bar
             EditorGUI.BeginChangeCheck();
             Rect searchRect = EditorGUILayout.GetControlRect(GUILayout.MinWidth(200));
             float oldWidth = EditorGUIUtility.labelWidth;
@@ -704,10 +725,12 @@ namespace Neonalig.GameEvents.Editor
 
                 SerializedObject holderObj = _filtered[i];
                 var obj = (GameEventHolder)holderObj.targetObject;
+
                 Rect line = EditorGUILayout.GetControlRect(GUILayout.Height(EditorGUIUtility.singleLineHeight), GUILayout.ExpandWidth(true));
                 EditorGUI.DrawRect(new Rect(line.x, line.y, TYPE_BAR_WIDTH, line.height), obj.EventColour);
                 line.xMin += TYPE_BAR_WIDTH;
-                EditorGUI.DrawRect(line, GetRowColour(i, false, _selectedIndex == i));
+
+                EditorGUI.DrawRect(line, GetRowColour(i, orphaned: false, selected: _selectedIndex == i));
 
                 float rightMargin = 0f;
                 if (obj.IsWeak)
@@ -718,6 +741,7 @@ namespace Neonalig.GameEvents.Editor
                     rightMargin += BUTTON_WIDTH;
                 if (obj.Times > 1)
                     rightMargin += OCCURRENCES_WIDTH;
+
                 var labelRect = new Rect(line) { width = line.width - rightMargin };
 
                 // Always allocate space for the delete button, even if it's not visible.
@@ -747,15 +771,15 @@ namespace Neonalig.GameEvents.Editor
                     labelRect.width -= timestampRect.width;
                 }
 
-                string content = obj.NiceName;
-                EditorGUI.LabelField(labelRect, content, ColouredLogStyle);
+                EditorGUI.LabelField(labelRect, obj.NiceName, ColouredLogStyle);
 
                 float nextX = labelRect.xMax;
+
                 if (obj.Times > 1)
                 {
                     GUIContent occ = EditorGUIUtility.TrTextContent(obj.Times.ToString("N0"));
                     float occWd = CountBadgeStyle.CalcSize(occ).x;
-                    const float JITTER_AVOIDANCE = 5f; // Round up to nearest pixel increment to avoid jitter due to non-monospaced font.
+                    const float JITTER_AVOIDANCE = 5f;
                     occWd = ((occWd + JITTER_AVOIDANCE - 1) / JITTER_AVOIDANCE) * JITTER_AVOIDANCE;
                     occWd = OCCURRENCES_WIDTH < occWd ? OCCURRENCES_WIDTH : occWd;
                     var occRc = new Rect(line) { x = nextX + OCCURRENCES_WIDTH - occWd, width = occWd };
@@ -788,7 +812,6 @@ namespace Neonalig.GameEvents.Editor
                     nextX += BUTTON_WIDTH;
                 }
 
-                // Check if the focused control is the current event, and if so, select it.
                 if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && line.Contains(Event.current.mousePosition))
                 {
                     _selectedIndex = i;
@@ -816,6 +839,7 @@ namespace Neonalig.GameEvents.Editor
                     GUI.ScrollTo(new Rect(0f, float.MaxValue, 0f, 0f));
                     break;
             }
+
             EditorGUILayout.EndScrollView();
         }
 
@@ -839,25 +863,31 @@ namespace Neonalig.GameEvents.Editor
             var holder = (GameEventHolder)holderObj.targetObject;
 
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button(EditorGUIUtility.TrIconContent("CrossIcon"), EditorStyles.toolbarButton, GUILayout.Width(20f)))
+            Rect topLine = EditorGUILayout.GetControlRect();
+            const float BUTTON_WIDTH = 20f;
+            Rect closeBtnRect = new Rect(topLine) { width = BUTTON_WIDTH };
+            Rect prevBtnRect = new Rect(topLine) { x = topLine.x + BUTTON_WIDTH, width = BUTTON_WIDTH };
+            Rect nextBtnRect = new Rect(topLine) { x = topLine.x + BUTTON_WIDTH * 2, width = BUTTON_WIDTH };
+            Rect titleRect = new Rect(topLine) { x = topLine.x + BUTTON_WIDTH * 3 + EditorGUIUtility.standardVerticalSpacing, width = topLine.width - BUTTON_WIDTH * 4 - EditorGUIUtility.standardVerticalSpacing };
+            Rect copyBtnRect = new Rect(topLine) { x = topLine.xMax - BUTTON_WIDTH, width = BUTTON_WIDTH };
+            if (GUI.Button(closeBtnRect, EditorGUIUtility.TrIconContent("winbtn_win_close"), EditorStyles.toolbarButton))
             {
                 _selectedIndex = -1;
-                _stackTraceScroll = _listenersScroll = _eventInfoScroll = Vector2.zero;
-                EditorGUILayout.EndHorizontal();
-                EditorGUILayout.EndVertical();
                 return;
             }
             EditorGUI.BeginDisabledGroup(_selectedIndex <= 0);
-            if (GUILayout.Button(EditorGUIUtility.TrIconContent("tab_prev"), EditorStyles.toolbarButton, GUILayout.Width(20f)))
+            if (GUI.Button(prevBtnRect, EditorGUIUtility.TrIconContent("tab_prev"), EditorStyles.toolbarButton))
                 _selectedIndex--;
             EditorGUI.EndDisabledGroup();
             EditorGUI.BeginDisabledGroup(_selectedIndex >= _filtered.Count - 1);
-            if (GUILayout.Button(EditorGUIUtility.TrIconContent("tab_next"), EditorStyles.toolbarButton, GUILayout.Width(20f)))
+            if (GUI.Button(nextBtnRect, EditorGUIUtility.TrIconContent("tab_next"), EditorStyles.toolbarButton))
                 _selectedIndex++;
             EditorGUI.EndDisabledGroup();
-            EditorGUILayout.LabelField("Details", EditorStyles.boldLabel);
-            EditorGUILayout.EndHorizontal();
+            EditorGUI.LabelField(titleRect, EditorGUIUtility.TrTextContent($"Details - #{_selectedIndex + 1} of {_filtered.Count}"), EditorStyles.boldLabel);
+            if (GUI.Button(copyBtnRect, EditorGUIUtility.TrIconContent("Clipboard", "Copy event details to clipboard."), EditorStyles.toolbarButton))
+            {
+                CopyAsJson(holder);
+            }
 
             EditorGUILayout.LabelField("Event Type", holder.NiceName, MiniColouredLogStyle);
             EditorGUILayout.LabelField("From Network", holder.IsWeak.ToString(), EditorStyles.miniLabel);
@@ -870,7 +900,19 @@ namespace Neonalig.GameEvents.Editor
 
             if (holder.ProvidesStackTrace)
             {
-                _showStackTrace = EditorGUILayout.Foldout(_showStackTrace, EditorGUIUtility.TrTextContent(holder.StackTraceObj != null ? "Stack Trace" : "Stack Trace (unloaded)", "The stack trace of the log entry."), true);
+                Rect showStackTraceRect = EditorGUILayout.GetControlRect();
+                _showStackTrace = EditorGUI.Foldout(showStackTraceRect, _showStackTrace, EditorGUIUtility.TrTextContent("Stack Trace", "The stack trace of the log entry."), true);
+                var e = Event.current;
+                if (e.type == EventType.MouseDown && e.button == 1 && showStackTraceRect.Contains(e.mousePosition))
+                {
+                    GenericMenu menu = new GenericMenu();
+                    menu.AddItem(new GUIContent("Copy Stack Trace to Clipboard"), false, () =>
+                    {
+                        GUIUtility.systemCopyBuffer = holder.StackTrace;
+                    });
+                    menu.ShowAsContext();
+                    e.Use();
+                }
                 if (_showStackTrace)
                 {
                     _stackTraceScroll = EditorGUILayout.BeginScrollView(_stackTraceScroll);
@@ -920,7 +962,21 @@ namespace Neonalig.GameEvents.Editor
             SerializedProperty eventProp = holderObj.FindProperty(nameof(GameEventHolder.GameEvent));
             if (eventProp.hasVisibleChildren)
             {
-                _showEventInfo = EditorGUILayout.Foldout(_showEventInfo, EditorGUIUtility.TrTextContent("Event Info", "The properties of the event.\n\nNote: Some properties may be hidden or read-only. Only those supported by Unity's serialization system will be displayed."), true);
+                Rect showEventInfoRect = EditorGUILayout.GetControlRect();
+                _showEventInfo = EditorGUI.Foldout(showEventInfoRect, _showEventInfo, EditorGUIUtility.TrTextContent("Event Info", "The properties of the event.\n\nNote: Some properties may be hidden or read-only. Only those supported by Unity's serialization system will be displayed."), true);
+                var e = Event.current;
+                if (e.type == EventType.MouseDown && e.button == 1 && showEventInfoRect.Contains(e.mousePosition))
+                {
+                    GenericMenu menu = new GenericMenu();
+                    menu.AddItem(new GUIContent("Copy Event Info as JSON"), false, () =>
+                    {
+                        holderObj.Update();
+                        string json = JsonUtility.ToJson(holder, true);
+                        GUIUtility.systemCopyBuffer = json;
+                    });
+                    menu.ShowAsContext();
+                    e.Use();
+                }
                 if (_showEventInfo)
                 {
                     _eventInfoScroll = EditorGUILayout.BeginScrollView(_eventInfoScroll);
@@ -961,17 +1017,15 @@ namespace Neonalig.GameEvents.Editor
 
         public static string GetMethodName(MethodBase method)
         {
-            // Example output: "void Namespace.Class.Method<T>(string arg2, T arg2)"
             StringBuilder sb = new();
             if (method is MethodInfo info)
-            {
                 sb.Append(GetTypeName(info.ReturnType)).Append(' ');
-            }
+
             if (method.DeclaringType is { } declaringType)
-            {
                 sb.Append(declaringType.FullName).Append('.');
-            }
+
             sb.Append(method.Name);
+
             if (method.IsGenericMethod)
             {
                 sb.Append('<');
@@ -984,15 +1038,14 @@ namespace Neonalig.GameEvents.Editor
                 }
                 sb.Append('>');
             }
+
             sb.Append('(');
             ParameterInfo[] parameters = method.GetParameters();
             bool first = true;
             foreach (ParameterInfo parameter in parameters)
             {
-                if (first)
-                    first = false;
-                else
-                    sb.Append(", ");
+                if (first) first = false;
+                else sb.Append(", ");
                 AppendParameter(sb, parameter);
             }
             sb.Append(')');
@@ -1053,7 +1106,6 @@ namespace Neonalig.GameEvents.Editor
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField(index.ToString("N0"), EditorStyles.boldLabel, GUILayout.Width(20f));
 
-            // If we can get the location information, display a more detailed form with clickable file paths.
             EditorGUILayout.BeginVertical();
 
             MethodBase? method = frame.GetMethod();
@@ -1072,12 +1124,63 @@ namespace Neonalig.GameEvents.Editor
                     : lineNumber > 0
                         ? $"{fileName} ({lineNumber})"
                         : fileName;
+
                 if (EditorGUILayout.LinkButton(location))
                     OpenInCodeEditor(fileName, lineNumber, columnNumber);
+
                 EditorGUILayout.EndHorizontal();
             }
+
             EditorGUILayout.EndVertical();
             EditorGUILayout.EndHorizontal();
+        }
+
+        void HandleCopyShortcut()
+        {
+            if (_selectedIndex < 0 || _selectedIndex >= _filtered.Count)
+                return;
+
+            if (EditorGUIUtility.editingTextField)
+                return; // Don't steal Ctrl+C from the search field / any text field.
+
+            Event e = Event.current;
+
+            if (e is { type: EventType.ValidateCommand, commandName: "Copy" })
+            {
+                e.Use();
+                return;
+            }
+
+            if (e is { type: EventType.ExecuteCommand, commandName: "Copy" })
+            {
+                var holder = (GameEventHolder)_filtered[_selectedIndex].targetObject;
+                CopyAsJson(holder);
+                e.Use();
+            }
+        }
+
+        static void CopyAsJson(GameEventHolder holder)
+        {
+            Debug.Log($"Copied event '{holder.NiceName}' to clipboard as JSON.");
+            string json = JsonUtility.ToJson(holder, true);
+            GUIUtility.systemCopyBuffer = json;
+        }
+
+        static void CopyMultipleAsJson(IReadOnlyCollection<GameEventHolder> holders)
+        {
+            if (holders.Count == 0)
+                return;
+            if (holders.Count == 1)
+            {
+                CopyAsJson(holders.First());
+                return;
+            }
+
+            Debug.Log($"Copied {holders.Count} events to clipboard as combined JSON.");
+            string[] jsons = holders.Select(holder => JsonUtility.ToJson(holder, true)).ToArray();
+            const int INDENT_SIZE = 2;
+            string combinedJson = "[\n" + string.Join(",\n", jsons.Select(json => string.Join("\n", json.Split('\n').Select(line => new string(' ', INDENT_SIZE) + line)))) + "\n]";
+            GUIUtility.systemCopyBuffer = combinedJson;
         }
 
         private static string GetMethodSignature(MethodBase method)
@@ -1114,10 +1217,8 @@ namespace Neonalig.GameEvents.Editor
 
         #endregion
 
-        /// <inheritdoc />
         void ISerializationCallbackReceiver.OnBeforeSerialize() { }
 
-        /// <inheritdoc />
         void ISerializationCallbackReceiver.OnAfterDeserialize()
         {
             int oldCount = _events.Count;
